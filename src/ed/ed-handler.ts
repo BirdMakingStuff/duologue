@@ -22,11 +22,42 @@ export interface Thread {
     title: string;
     type: ThreadType;
     document: string;
+    content?: string;
     created_at: string;
+    updated_at?: string;
     number: number;
     is_private?: boolean;
     is_anonymous?: boolean;
     anonymous_id?: number;
+    answers?: ThreadComment[];
+    comments?: ThreadComment[];
+    // Allow additional fields from Ed API without type errors
+    [key: string]: unknown;
+}
+
+export interface ThreadComment {
+    id: number;
+    content?: string;
+    document?: string;
+    user_id?: number;
+    created_at?: string;
+    comments?: ThreadComment[];
+    endorsed?: boolean;
+    [key: string]: unknown;
+}
+
+export interface TrackedThreadState {
+    courseId: string;
+    threadId: number;
+    // channelId -> messageId (a thread may be forwarded to multiple channels)
+    messages: Record<string, string>;
+    title: string;
+    document: string;
+    hash: string;
+    commentCount: number;
+    updatedAt?: string;
+    lastCheckedAt: number;
+    createdAt: string;
 }
 
 interface CourseInfo {
@@ -53,6 +84,7 @@ interface EdStorage {
     courses: Record<string, CourseInfo>;
     announcementBindings: Record<string, string[]>;
     threadBindings: Record<string, string[]>;
+    trackedThreads: Record<string, TrackedThreadState>;
 }
 
 axios.defaults.baseURL = 'https://edstem.org/api/';
@@ -96,6 +128,7 @@ let edStorage: EdStorage = {
     courses: {},
     announcementBindings: {},
     threadBindings: {},
+    trackedThreads: {},
 };
 
 // ED_COURSES: comma-separated list of numerical course IDs to whitelist.
@@ -123,12 +156,21 @@ function loadStorageFromDisk(): void {
     try {
         const stored = fs.readFileSync(storagePath, 'utf-8');
         edStorage = JSON.parse(stored) as EdStorage;
+        // Migration: ensure trackedThreads exists for older storage files.
+        if (!edStorage.trackedThreads) {
+            edStorage.trackedThreads = {};
+        }
+        // Ensure per-course maps exist even if file is old
+        if (!edStorage.courses) edStorage.courses = {};
+        if (!edStorage.announcementBindings) edStorage.announcementBindings = {};
+        if (!edStorage.threadBindings) edStorage.threadBindings = {};
     } catch (error) {
         // If the storage file doesn't exist yet, fall back to the default object.
         edStorage = {
             courses: {},
             announcementBindings: {},
             threadBindings: {},
+            trackedThreads: {},
         };
         if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
             console.error(`[${(new Date()).toLocaleString()}] Failed to read storage file:`, error);
@@ -365,12 +407,134 @@ export function GetCourseBindings(courseId: number | string, type?: 'announcemen
     return channelIds;
 }
 
+/* Tracked thread helpers for #11 */
+
+const MAX_TRACKED_THREADS = 1000;
+
+function getTrackedKey(courseId: number | string, threadId: number | string): string {
+    return `${courseId.toString()}-${threadId.toString()}`;
+}
+
+function getThreadDocument(thread: Thread): string {
+    // Ed list view uses `document`, detail view uses `content`; prefer whichever is present.
+    const doc = (thread as unknown as { document?: unknown }).document;
+    if (typeof doc === 'string') return doc;
+    const content = (thread as unknown as { content?: unknown }).content;
+    if (typeof content === 'string') return content;
+    return '';
+}
+
+export function computeThreadHash(thread: Thread): string {
+    const doc = getThreadDocument(thread);
+    return `${thread.title}\x00${doc}`;
+}
+
+function countCommentsRecursive(items?: ThreadComment[]): number {
+    if (!items || !Array.isArray(items) || items.length === 0) return 0;
+    let count = items.length;
+    for (const item of items) {
+        if (item.comments && Array.isArray(item.comments)) {
+            count += countCommentsRecursive(item.comments);
+        }
+    }
+    return count;
+}
+
+export function countThreadComments(thread: Thread): number {
+    const answers = (thread as unknown as { answers?: ThreadComment[] }).answers;
+    const comments = (thread as unknown as { comments?: ThreadComment[] }).comments;
+    return countCommentsRecursive(answers) + countCommentsRecursive(comments);
+}
+
+export function TrackThreadMessage(
+    courseId: number | string,
+    threadId: number | string,
+    channelId: string,
+    messageId: string,
+    threadSnapshot: Thread,
+): void {
+    const key = getTrackedKey(courseId, threadId);
+    if (!edStorage.trackedThreads) edStorage.trackedThreads = {};
+    const existing = edStorage.trackedThreads[key];
+    const doc = getThreadDocument(threadSnapshot);
+    const hash = computeThreadHash(threadSnapshot);
+    const commentCount = countThreadComments(threadSnapshot);
+    const now = Date.now();
+    if (existing) {
+        existing.messages[channelId] = messageId;
+        existing.title = threadSnapshot.title;
+        existing.document = doc;
+        existing.hash = hash;
+        existing.commentCount = commentCount;
+        existing.updatedAt = threadSnapshot.updated_at as string | undefined;
+        existing.lastCheckedAt = now;
+    } else {
+        edStorage.trackedThreads[key] = {
+            courseId: courseId.toString(),
+            threadId: Number(threadId),
+            messages: { [channelId]: messageId },
+            title: threadSnapshot.title,
+            document: doc,
+            hash,
+            commentCount,
+            updatedAt: threadSnapshot.updated_at as string | undefined,
+            lastCheckedAt: now,
+            createdAt: threadSnapshot.created_at,
+        };
+    }
+    saveStorageToDisk();
+}
+
+export function GetTrackedThreadsForCourse(courseId: number | string): TrackedThreadState[] {
+    if (!edStorage.trackedThreads) return [];
+    const cid = courseId.toString();
+    return Object.values(edStorage.trackedThreads).filter(t => t.courseId === cid);
+}
+
+export function UpdateTrackedSnapshot(courseId: number | string, threadId: number | string, latestThread: Thread): void {
+    const key = getTrackedKey(courseId, threadId);
+    const entry = edStorage.trackedThreads?.[key];
+    if (!entry) return;
+    entry.title = latestThread.title;
+    entry.document = getThreadDocument(latestThread);
+    entry.hash = computeThreadHash(latestThread);
+    entry.commentCount = countThreadComments(latestThread);
+    entry.updatedAt = latestThread.updated_at as string | undefined;
+    entry.lastCheckedAt = Date.now();
+    saveStorageToDisk();
+}
+
+export function RemoveTrackedMessage(courseId: number | string, threadId: number | string, channelId: string): void {
+    const key = getTrackedKey(courseId, threadId);
+    const entry = edStorage.trackedThreads?.[key];
+    if (!entry) return;
+    delete entry.messages[channelId];
+    if (Object.keys(entry.messages).length === 0) {
+        delete edStorage.trackedThreads[key];
+    }
+    saveStorageToDisk();
+}
+
+export function GetTrackedThread(courseId: number | string, threadId: number | string): TrackedThreadState | undefined {
+    return edStorage.trackedThreads?.[getTrackedKey(courseId, threadId)];
+}
+
 /*
 Saves to disk
 */
 
 function saveStorageToDisk(): void {
     try {
+        // Bounded cleanup: drop oldest tracked threads if we exceed MAX_TRACKED_THREADS
+        if (edStorage.trackedThreads && Object.keys(edStorage.trackedThreads).length > MAX_TRACKED_THREADS) {
+            const entries = Object.entries(edStorage.trackedThreads);
+            entries.sort((a, b) => a[1].lastCheckedAt - b[1].lastCheckedAt);
+            const toDelete = entries.length - MAX_TRACKED_THREADS;
+            for (let i = 0; i < toDelete; i++) {
+                delete edStorage.trackedThreads[entries[i][0]];
+            }
+            console.log(`[${(new Date()).toLocaleString()}] Pruned ${toDelete} old tracked threads.`);
+        }
         fs.mkdirSync(path.dirname(storagePath), { recursive: true });
         fs.writeFileSync(storagePath, JSON.stringify(edStorage));
         console.log(`[${(new Date()).toLocaleString()}] Saved to storage!`);
